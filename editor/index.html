@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Git Review Notes</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span id="file-pill" class="file-label">Markdown</span>
+          <span id="doc-hint-select" class="hint"></span>
+          <span id="summary-pill" class="sr-only" role="status"></span>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-refresh" class="icon-button" type="button"></button>
+          <button id="btn-filters" class="icon-button" type="button" aria-controls="filters" aria-expanded="false"></button>
+          <button id="btn-toggle-drawer" class="icon-button count-button" type="button" aria-controls="notes-drawer"></button>
+        </div>
+      </header>
+
+      <section id="filters" class="filters" hidden>
+        <div id="status-tabs" class="filter-tabs" role="group">
+          <button class="filter-tab" type="button" data-status="all"></button>
+          <button class="filter-tab" type="button" data-status="open"></button>
+          <button class="filter-tab" type="button" data-status="resolved"></button>
+        </div>
+        <input id="search-input" class="text-input" type="search" />
+        <select id="author-filter" class="select-input"></select>
+        <button id="btn-toggle-resolved" class="btn" type="button"></button>
+        <button id="btn-reset" class="btn" type="button" hidden></button>
+      </section>
+      <div id="binding-banner" class="binding-banner hidden">
+        <span id="binding-message"></span>
+        <select id="binding-select" class="select-input"></select>
+      </div>
+      <details id="issue-banner" class="issue-banner" hidden>
+        <summary id="issue-summary"></summary>
+        <div id="issue-list"></div>
+      </details>
+
+      <main id="doc-pane" class="doc-pane">
+        <div class="page">
+          <article id="markdown-body" class="markdown-body"></article>
+          <aside id="notes-drawer" class="notes-drawer">
+            <div id="composer-card" class="composer-card hidden">
+              <div class="thread-head">
+                <strong id="composer-title"></strong>
+                <span id="composer-line-badge" class="meta"></span>
+              </div>
+              <div id="composer-quote" class="quote-box"></div>
+              <textarea id="composer-textarea" class="textarea-input" rows="3" aria-labelledby="composer-title" aria-describedby="doc-hint-storage"></textarea>
+              <div class="form-actions">
+                <button id="btn-composer-cancel" class="btn" type="button"></button>
+                <button id="btn-composer-submit" class="btn btn-primary" type="button" disabled></button>
+              </div>
+              <span id="doc-hint-storage" class="sr-only"></span>
+            </div>
+            <div id="threads-container"></div>
+          </aside>
+        </div>
+      </main>
+    </div>
+
+    <div id="selection-popover" class="selection-popover hidden">
+      <button id="btn-annotate-selection" class="btn" type="button"></button>
+    </div>
+    <div id="error-toast" class="error-toast hidden" role="alert"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
