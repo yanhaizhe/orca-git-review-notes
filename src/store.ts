@@ -1,16 +1,22 @@
-import { randomBytes } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, normalize, resolve, sep } from 'node:path'
+import { locateThreads, normalizeRepoRelativePath } from './document'
+import { categories, triage, validActor, validAssignee, validTriage } from './inbox'
+import { validSuggestions } from './suggestion-model'
 import { withThreadLock } from './thread-lock'
 import {
   buildReplyTree,
   filterThreads,
   flattenReplyTree,
+  replyExcerpt,
   sortThreadsForDisplay
 } from './thread-model'
 import type {
   ReviewAuthor,
+  ReviewCategory,
   ReviewReply,
+  ReviewMetadata,
   ReviewThread,
   StatusAction,
   StatusHistoryEntry,
@@ -37,20 +43,13 @@ export function sanitizeStorageDir(input: unknown): string {
   return parts.join('/')
 }
 
-export function normalizeRepoRelativePath(relPath: string): string {
-  const cleaned = relPath.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
-  const parts = cleaned.split('/').filter(Boolean)
-  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..' || p.includes('\0'))) {
-    throw new Error(`Invalid repository relative path: ${relPath}`)
-  }
-  return parts.join('/')
-}
+export { normalizeRepoRelativePath }
 
 export function isValidThreadId(id: string): boolean {
-  return THREAD_ID_RE.test(id)
+  return typeof id === 'string' && THREAD_ID_RE.test(id)
 }
 
-export function generateId(prefix: 'thr' | 'rep' | 'evt', now = new Date()): string {
+export function generateId(prefix: 'thr' | 'rep' | 'evt' | 'sug', now = new Date()): string {
   const y = now.getUTCFullYear()
   const m = String(now.getUTCMonth() + 1).padStart(2, '0')
   const d = String(now.getUTCDate()).padStart(2, '0')
@@ -110,6 +109,8 @@ function normalizeAnchor(raw: unknown): TextAnchor {
     endLine: endLineRaw,
     ...(typeof obj.startColumn === 'number' && Number.isInteger(obj.startColumn) && obj.startColumn > 0
       ? { startColumn: obj.startColumn } : {}),
+    ...(typeof obj.confirmedDigest === 'string' && /^[a-f0-9]{64}$/.test(obj.confirmedDigest)
+      ? { confirmedDigest: obj.confirmedDigest } : {}),
     ...(baseCommit ? { baseCommit } : {})
   }
 }
@@ -152,14 +153,30 @@ function normalizeStatusEntry(raw: unknown): StatusHistoryEntry | null {
     action,
     by: normalizeAuthor(obj.by as Partial<ReviewAuthor>),
     at,
+    ...(typeof obj.replyId === 'string' && obj.replyId ? { replyId: obj.replyId } : {}),
     ...(note ? { note } : {})
   }
+}
+
+function validReview(value: unknown): value is ReviewMetadata {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const review = value as ReviewMetadata
+  if (typeof review.updatedAt !== 'string' || !review.updatedAt) return false
+  if (review.suggestions !== undefined && !validSuggestions(review.suggestions)) return false
+  if (review.triage !== undefined && !validTriage(review.triage)) return false
+  if (review.anchorHistory !== undefined && (!Array.isArray(review.anchorHistory) ||
+    !review.anchorHistory.every(entry => entry && typeof entry.filePath === 'string' &&
+      validActor(entry.by) && typeof entry.at === 'string' &&
+      typeof entry.anchor?.exact === 'string' && Number.isInteger(entry.anchor.startLine) &&
+      Number.isInteger(entry.anchor.endLine)))) return false
+  return true
 }
 
 export function parseReviewThread(raw: unknown): ReviewThread | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
-  if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1) return null
+  if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1 && obj.schemaVersion !== 2) return null
+  if (obj.schemaVersion === 2 ? !validReview(obj.review) : obj.review !== undefined) return null
   if (typeof obj.id !== 'string' || !isValidThreadId(obj.id.trim())) return null
   if (typeof obj.filePath !== 'string' || !obj.filePath.trim()) return null
 
@@ -204,7 +221,8 @@ export function parseReviewThread(raw: unknown): ReviewThread | null {
   statusHistory.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
 
   return {
-    schemaVersion: 1,
+    schemaVersion: obj.schemaVersion === 2 ? 2 : 1,
+    ...(obj.schemaVersion === 2 ? { review: obj.review as ReviewMetadata } : {}),
     id: obj.id.trim(),
     filePath,
     status,
@@ -228,6 +246,39 @@ export function serializeReviewThread(thread: ReviewThread): string {
   return `${JSON.stringify(normalized, null, 2)}\n`
 }
 
+// Keep deleted ancestors only when a surviving descendant still needs them.
+// Walking from live nodes also handles an entire deleted chain in one pass.
+function pruneReplies(replies: ReviewReply[], removed: Set<string>) {
+  const byId = new Map(replies.map(r => [r.id, r]))
+  const keep = new Set<string>()
+  for (const reply of replies) {
+    if (reply.deleted || removed.has(reply.id)) continue
+    let node: ReviewReply | undefined = reply
+    while (node && !keep.has(node.id)) {
+      keep.add(node.id)
+      node = node.parentId ? byId.get(node.parentId) : undefined
+    }
+  }
+  const retained: ReviewReply[] = []
+  for (const reply of replies) {
+    if (!keep.has(reply.id)) removed.add(reply.id)
+    else if (removed.has(reply.id)) retained.push({ ...reply, body: '', deleted: true })
+    else retained.push(reply)
+  }
+  return { replies: retained, deletedReplyIds: [...removed].sort() }
+}
+
+// Only generated excerpts are linked. A user's free-form historical note is independent.
+function refreshExcerpts(history: StatusHistoryEntry[], replies: ReviewReply[]) {
+  const live = new Map(replies.filter(r => !r.deleted).map(r => [r.id, r.body]))
+  return history.map(entry => {
+    if (!entry.replyId) return entry
+    const body = live.get(entry.replyId)
+    const { note: _old, ...rest } = entry
+    return body ? { ...rest, note: replyExcerpt(body, 80) } : rest
+  })
+}
+
 /**
  * Merge snapshots by entity ID. A reply or status change does not edit the root body.
  */
@@ -243,23 +294,15 @@ export function mergeReviewThreads(disk: ReviewThread, incoming: ReviewThread): 
     } else {
       const prevTime = prev.updatedAt ?? prev.createdAt
       const nextTime = r.updatedAt ?? r.createdAt
-      if (r.deleted || (!prev.deleted && nextTime >= prevTime)) {
+      const wins = nextTime > prevTime || (nextTime === prevTime && JSON.stringify(r) > JSON.stringify(prev))
+      if (r.deleted !== prev.deleted ? r.deleted : wins) {
         replyMap.set(r.id, r)
       }
     }
   }
-  const deletedReplyIds = [...new Set([...(disk.deletedReplyIds ?? []), ...(incoming.deletedReplyIds ?? [])])].sort()
-  const parents = new Set([...replyMap.values()].map((r) => r.parentId))
-  for (const id of deletedReplyIds) {
-    const reply = replyMap.get(id)
-    if (reply && parents.has(id)) {
-      replyMap.set(id, { ...reply, body: '', deleted: true })
-    } else {
-      replyMap.delete(id)
-    }
-  }
-  const mergedReplies = Array.from(replyMap.values()).sort(
-    (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
+  const { replies: mergedReplies, deletedReplyIds } = pruneReplies(
+    [...replyMap.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
+    new Set([...(disk.deletedReplyIds ?? []), ...(incoming.deletedReplyIds ?? [])])
   )
 
   const historyMap = new Map<string, StatusHistoryEntry>()
@@ -267,22 +310,25 @@ export function mergeReviewThreads(disk: ReviewThread, incoming: ReviewThread): 
     historyMap.set(e.id, e)
   }
   for (const e of incoming.statusHistory) {
-    historyMap.set(e.id, e)
+    const prior = historyMap.get(e.id)
+    if (!prior || JSON.stringify(e) > JSON.stringify(prior)) historyMap.set(e.id, e)
   }
   const mergedHistory = Array.from(historyMap.values()).sort(
     (a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id)
   )
 
+  const latest = incoming.updatedAt > disk.updatedAt ||
+    (incoming.updatedAt === disk.updatedAt && incoming.filePath > disk.filePath) ? incoming : disk
   const latestEvent = mergedHistory[mergedHistory.length - 1]
   const derivedStatus: ThreadStatus = latestEvent
     ? latestEvent.action === 'resolved'
       ? 'resolved'
       : 'open'
-    : incoming.updatedAt >= disk.updatedAt
-      ? incoming.status
-      : disk.status
+    : latest.status
 
-  const newer = (incoming.bodyUpdatedAt ?? incoming.createdAt) > (disk.bodyUpdatedAt ?? disk.createdAt)
+  const incomingTime = incoming.bodyUpdatedAt ?? incoming.createdAt
+  const diskTime = disk.bodyUpdatedAt ?? disk.createdAt
+  const newer = incomingTime > diskTime || (incomingTime === diskTime && incoming.body > disk.body)
     ? incoming : disk
   const timestamps = [
     disk.updatedAt,
@@ -292,20 +338,25 @@ export function mergeReviewThreads(disk: ReviewThread, incoming: ReviewThread): 
   ].sort()
   const maxUpdatedAt = timestamps[timestamps.length - 1] ?? newer.updatedAt
 
+  // A reply on a stale v1 snapshot cannot discard a newer shared extension.
+  const metadata = [disk, incoming].filter(t => t.review).sort((a, b) =>
+    a.review!.updatedAt.localeCompare(b.review!.updatedAt) ||
+    JSON.stringify(a.review).localeCompare(JSON.stringify(b.review))).at(-1)
   return {
-    schemaVersion: 1,
+    schemaVersion: metadata ? 2 : 1,
+    ...(metadata ? { review: metadata.review } : {}),
     id: disk.id,
-    filePath: incoming.filePath || disk.filePath,
+    filePath: (metadata ?? latest).filePath,
     status: derivedStatus,
     createdAt: disk.createdAt <= incoming.createdAt ? disk.createdAt : incoming.createdAt,
     updatedAt: maxUpdatedAt,
     author: disk.author,
-    anchor: newer.anchor,
+    anchor: (metadata ?? newer).anchor,
     body: newer.body,
     ...(newer.bodyUpdatedAt ? { bodyUpdatedAt: newer.bodyUpdatedAt } : {}),
     replies: mergedReplies,
     ...(deletedReplyIds.length ? { deletedReplyIds } : {}),
-    statusHistory: mergedHistory
+    statusHistory: refreshExcerpts(mergedHistory, mergedReplies)
   }
 }
 
@@ -358,6 +409,41 @@ function monotonicIso(now: Date, previousTimestamps: readonly string[]): string 
   return new Date(ms).toISOString()
 }
 
+/** Lazily upgrade only when using an extension. Keep unrecognized v2 keys intact. */
+export function updateMetadata(
+  thread: ReviewThread, change: (at: string) => Partial<ReviewMetadata>, now = new Date()
+): ReviewThread {
+  const updatedAt = monotonicIso(now, [thread.updatedAt, thread.review?.updatedAt ?? ''])
+  return {
+    ...thread, schemaVersion: 2, updatedAt,
+    review: { ...thread.review, ...change(updatedAt), updatedAt }
+  }
+}
+
+export function setTriage(
+  thread: ReviewThread, assignee: ReviewAuthor | null, category: ReviewCategory, by: ReviewAuthor
+): ReviewThread {
+  if (!validAssignee(assignee) || !categories.includes(category)) throw new Error('Invalid assignee or category.')
+  const previous = triage(thread)
+  const owner = assignee && normalizeAuthor(assignee)
+  if (previous.category === category && previous.assignee?.name === owner?.name &&
+      previous.assignee?.email === owner?.email) return thread
+  return updateMetadata(thread, at => ({
+    triage: [...(thread.review?.triage ?? []), { id: generateId('evt'), at, by, assignee: owner, category }]
+  }))
+}
+
+export function relocateThread(
+  thread: ReviewThread, filePath: string, anchor: TextAnchor, author: ReviewAuthor
+): ReviewThread {
+  const updated = updateMetadata(thread, at => ({
+    anchorHistory: [...(thread.review?.anchorHistory ?? []), {
+      at, by: author, filePath: thread.filePath, anchor: thread.anchor
+    }]
+  }))
+  return { ...updated, filePath: normalizeRepoRelativePath(filePath), anchor }
+}
+
 export function addReplyToThread(
   thread: ReviewThread,
   params: {
@@ -365,6 +451,8 @@ export function addReplyToThread(
     author: ReviewAuthor
     body: string
     now?: Date
+    replyId?: string
+    resolve?: boolean
   }
 ): { thread: ReviewThread; reply: ReviewReply } {
   const body = params.body.trim()
@@ -374,23 +462,33 @@ export function addReplyToThread(
   const now = params.now ?? new Date()
   const iso = monotonicIso(now, [thread.updatedAt, ...thread.replies.map((r) => r.createdAt)])
   const parentId = params.parentId ?? null
+  const author = normalizeAuthor(params.author)
+  if (params.replyId) {
+    const existing = thread.replies.find(r => r.id === params.replyId)
+    if (existing && !existing.deleted && existing.body === body && existing.parentId === parentId &&
+        existing.author.name === author.name && existing.author.email === author.email) {
+      // A lost response can be retried after the thread has already been reopened.
+      return { thread, reply: existing }
+    }
+    if (existing || thread.deletedReplyIds?.includes(params.replyId)) {
+      throw new Error('This reply has already been changed or deleted. Refresh before retrying.')
+    }
+  }
   if (parentId && !thread.replies.some((r) => r.id === parentId && !r.deleted)) {
     throw new Error('Parent reply no longer exists')
   }
   const reply: ReviewReply = {
-    id: generateId('rep', now),
+    id: params.replyId ?? generateId('rep', now),
     parentId,
-    author: normalizeAuthor(params.author),
+    author,
     body,
     createdAt: iso
   }
+  const next = { ...thread, updatedAt: iso, replies: [...thread.replies, reply] }
+  if (!params.resolve) return { reply, thread: next }
   return {
     reply,
-    thread: {
-      ...thread,
-      updatedAt: iso,
-      replies: [...thread.replies, reply]
-    }
+    thread: transitionThreadStatus(next, 'resolved', params.author, replyExcerpt(body, 80), now, reply.id)
   }
 }
 
@@ -422,7 +520,8 @@ export function editReplyInThread(
   return {
     ...thread,
     updatedAt: iso,
-    replies
+    replies,
+    statusHistory: refreshExcerpts(thread.statusHistory, replies)
   }
 }
 
@@ -435,26 +534,17 @@ export function deleteReplyInThread(
   if (!exists) {
     throw new Error(`Reply not found: ${replyId}`)
   }
-  const hasChildren = thread.replies.some((r) => r.parentId === replyId)
   const iso = monotonicIso(now, [thread.updatedAt])
-  const replies = hasChildren
-    ? thread.replies.map((r) =>
-        r.id === replyId
-          ? {
-              ...r,
-              body: '',
-              deleted: true,
-              updatedAt: iso
-            }
-          : r
-      )
-    : thread.replies.filter((r) => r.id !== replyId)
-
+  const { replies, deletedReplyIds } = pruneReplies(
+    thread.replies.map(r => r.id === replyId ? { ...r, body: '', deleted: true, updatedAt: iso } : r),
+    new Set(thread.deletedReplyIds ?? [])
+  )
   return {
     ...thread,
     updatedAt: iso,
-    ...(!hasChildren ? { deletedReplyIds: [...new Set([...(thread.deletedReplyIds ?? []), replyId])].sort() } : {}),
-    replies
+    ...(deletedReplyIds.length ? { deletedReplyIds } : {}),
+    replies,
+    statusHistory: refreshExcerpts(thread.statusHistory, replies)
   }
 }
 
@@ -476,12 +566,28 @@ export function updateThreadBody(
   }
 }
 
+export function updateThreadFilePath(
+  thread: ReviewThread,
+  nextFilePath: string,
+  now = new Date()
+): ReviewThread {
+  const normalized = normalizeRepoRelativePath(nextFilePath)
+  if (normalized === thread.filePath) return thread
+  const iso = monotonicIso(now, [thread.updatedAt])
+  return {
+    ...thread,
+    filePath: normalized,
+    updatedAt: iso
+  }
+}
+
 export function transitionThreadStatus(
   thread: ReviewThread,
   nextStatus: ThreadStatus,
   by: ReviewAuthor,
   note?: string,
-  now = new Date()
+  now = new Date(),
+  replyId?: string
 ): ReviewThread {
   if (thread.status === nextStatus) {
     return thread
@@ -496,6 +602,7 @@ export function transitionThreadStatus(
     action,
     by: normalizeAuthor(by),
     at: iso,
+    ...(replyId ? { replyId } : {}),
     ...(note?.trim() ? { note: note.trim() } : {})
   }
   return {
@@ -508,6 +615,23 @@ export function transitionThreadStatus(
 
 function missing(err: unknown): boolean {
   return (err as { code?: string })?.code === 'ENOENT'
+}
+
+// A checkout may contain symlinks, including a link to another workspace.
+// Check every component before reading a discussion or creating its lock.
+async function checkStorage(root: string, storageDir: string): Promise<void> {
+  let current = root
+  const parts = sanitizeStorageDir(storageDir).split('/')
+  if (parts.some(p => p.toLowerCase() === '.git')) throw new Error('Invalid review folder')
+  for (const part of [...parts, THREADS_SUBDIR]) {
+    current = join(current, part)
+    try {
+      if (!(await lstat(current)).isDirectory()) throw new Error('Unsafe review folder')
+    } catch (err) {
+      if (missing(err)) return
+      throw err
+    }
+  }
 }
 
 class InvalidThreadFile extends Error {
@@ -527,7 +651,7 @@ function decodeThread(raw: string, name: string): ReviewThread {
   } catch {
     throw new InvalidThreadFile('invalidJson', name)
   }
-  if (data?.schemaVersion !== undefined && data.schemaVersion !== 1) {
+  if (data?.schemaVersion !== undefined && data.schemaVersion !== 1 && data.schemaVersion !== 2) {
     throw new InvalidThreadFile('unsupportedVersion', name)
   }
   const thread = parseReviewThread(data)
@@ -544,15 +668,57 @@ function decodeThread(raw: string, name: string): ReviewThread {
   return thread
 }
 
+export function hasConflictMarkers(raw: string): boolean {
+  return /^<<<<<<< /m.test(raw) && /^=======$/m.test(raw) && /^>>>>>>> /m.test(raw)
+}
+
+/** Extract ours and theirs text from Git 2-way or diff3 conflict markers. */
+export function parseConflictSides(raw: string): { ours: string; theirs: string } | null {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  const ours: string[] = []
+  const theirs: string[] = []
+  let state: 'normal' | 'ours' | 'base' | 'theirs' = 'normal'
+  let blocks = 0
+
+  for (const line of lines) {
+    if (line.startsWith('<<<<<<< ')) {
+      if (state !== 'normal') return null
+      state = 'ours'
+      blocks++
+    } else if (line.startsWith('||||||| ')) {
+      if (state !== 'ours') return null
+      state = 'base'
+    } else if (line === '=======') {
+      if (state !== 'ours' && state !== 'base') return null
+      state = 'theirs'
+    } else if (line.startsWith('>>>>>>> ')) {
+      if (state !== 'theirs') return null
+      state = 'normal'
+    } else if (state === 'normal') {
+      ours.push(line)
+      theirs.push(line)
+    } else if (state === 'ours') {
+      ours.push(line)
+    } else if (state === 'theirs') {
+      theirs.push(line)
+    }
+  }
+
+  if (state !== 'normal' || blocks === 0) return null
+  return { ours: ours.join('\n'), theirs: theirs.join('\n') }
+}
+
 export async function readAllThreadsFromDisk(
   workspaceRoot: string,
   storageDir = DEFAULT_STORAGE_DIR,
-  issues: ThreadReadIssue[] = []
+  issues: ThreadReadIssue[] = [],
+  mode: 'display' | 'raw' = 'display'
 ): Promise<ReviewThread[]> {
   const dir = getThreadsDirPath(workspaceRoot, storageDir)
   const relativeDir = sanitizeStorageDir(storageDir) + '/' + THREADS_SUBDIR
   let entries: string[]
   try {
+    await checkStorage(workspaceRoot, storageDir)
     entries = await readdir(dir)
   } catch (err) {
     if (!missing(err)) issues.push({ path: relativeDir, reason: 'unreadable' })
@@ -561,22 +727,29 @@ export async function readAllThreadsFromDisk(
   const threads: ReviewThread[] = []
   for (const name of entries.sort()) {
     if (!name.endsWith('.json')) continue
+    let raw: string | null = null
     try {
-      threads.push(decodeThread(await readFile(join(dir, name), 'utf8'), name))
+      raw = await readIfPresent(join(dir, name))
+      if (raw !== null) threads.push(decodeThread(raw, name))
     } catch (err) {
       if (!missing(err)) {
+        const reason = err instanceof InvalidThreadFile ? err.reason : 'unreadable'
+        const conflict = reason === 'invalidJson' && raw !== null && hasConflictMarkers(raw)
         issues.push({
           path: relativeDir + '/' + name,
-          reason: err instanceof InvalidThreadFile ? err.reason : 'unreadable'
+          reason,
+          ...(conflict ? { conflict: true } : {})
         })
       }
     }
   }
+  if (mode === 'display') await locateThreads(workspaceRoot, sanitizeStorageDir(storageDir), threads)
   return sortThreadsForDisplay(threads)
 }
 
 async function readIfPresent(path: string): Promise<string | null> {
   try {
+    if (!(await lstat(path)).isFile()) throw new Error('Expected a regular review file')
     return await readFile(path, 'utf8')
   } catch (err) {
     if (missing(err)) return null
@@ -589,81 +762,182 @@ export async function readThreadFromDisk(
   threadId: string,
   storageDir = DEFAULT_STORAGE_DIR
 ): Promise<ReviewThread | null> {
+  await checkStorage(workspaceRoot, storageDir)
   const raw = await readIfPresent(getThreadFilePath(workspaceRoot, threadId, storageDir))
   return raw === null ? null : decodeThread(raw, threadId + '.json')
+}
+
+// The lock only coordinates plugin instances. Revalidate the user-visible
+// workspace after any wait, then compare the bytes last read from disk.
+type BeforeCommit = () => Promise<void>
+
+async function commitChange(
+  path: string, raw: string | null, next: ReviewThread | null, beforeCommit?: BeforeCommit
+) {
+  const verify = async () => {
+    await beforeCommit?.()
+    if ((await readIfPresent(path)) !== raw) {
+      throw Object.assign(new Error('Review file changed on disk. Refresh and retry.'), { code: 'conflict' })
+    }
+  }
+  if (!next) {
+    await verify()
+    await rm(path)
+    return
+  }
+  const content = serializeReviewThread(next)
+  const tmp = path + '.' + randomBytes(8).toString('hex') + '.tmp'
+  try {
+    await writeFile(tmp, content, 'utf8')
+    await verify()
+    await rename(tmp, path)
+  } finally {
+    await rm(tmp, { force: true })
+  }
 }
 
 async function changeThread<T extends ReviewThread | null>(
   root: string,
   id: string,
   storageDir: string,
-  change: (current: ReviewThread | null) => T
+  change: (current: ReviewThread | null) => T,
+  beforeCommit?: BeforeCommit
 ): Promise<T> {
   const path = getThreadFilePath(root, id, storageDir)
+  await checkStorage(root, storageDir)
   await mkdir(getThreadsDirPath(root, storageDir), { recursive: true })
   return withThreadLock(path, async () => {
     const raw = await readIfPresent(path)
     const current = raw === null ? null : decodeThread(raw, id + '.json')
     const next = change(current)
+    if (next === current) return next
     if (next && next.id !== id) throw new Error('Cannot change review thread ID')
 
-    // Git and external editors do not participate in our advisory lock.
-    const verifyUnchanged = async () => {
-      if ((await readIfPresent(path)) !== raw) {
-        throw Object.assign(new Error('Review file changed on disk. Refresh and retry.'), { code: 'conflict' })
-      }
-    }
-    if (!next) {
-      if (current) {
-        await verifyUnchanged()
-        await rm(path)
-      }
-      return next
-    }
-    const content = serializeReviewThread(next)
-    const tmp = path + '.' + randomBytes(8).toString('hex') + '.tmp'
-    try {
-      await writeFile(tmp, content, 'utf8')
-      await verifyUnchanged()
-      await rename(tmp, path)
-    } finally {
-      await rm(tmp, { force: true })
-    }
+    await commitChange(path, raw, next, beforeCommit)
     return next
   })
 }
 
-export async function writeThreadToDisk(
+export function writeThreadToDisk(
   root: string,
   thread: ReviewThread,
-  storageDir = DEFAULT_STORAGE_DIR
+  storageDir = DEFAULT_STORAGE_DIR,
+  beforeCommit?: BeforeCommit
 ): Promise<ReviewThread> {
-  return changeThread(root, thread.id, storageDir, (disk) =>
-    disk ? mergeReviewThreads(disk, thread) : thread
-  )
+  return changeThread(root, thread.id, storageDir, disk =>
+    disk ? mergeReviewThreads(disk, thread) : thread, beforeCommit)
 }
 
-export async function mutateThreadOnDisk(
+/** Retrying a native import must never merge over an existing discussion. */
+export function insertThreadOnce(
+  root: string, thread: ReviewThread, storageDir: string, beforeCommit?: BeforeCommit
+): Promise<ReviewThread> {
+  return changeThread(root, thread.id, storageDir, (disk) => disk ?? thread, beforeCommit)
+}
+
+export function mutateThreadOnDisk(
   root: string,
   id: string,
   storageDir: string,
-  update: (thread: ReviewThread) => ReviewThread
+  update: (thread: ReviewThread) => ReviewThread,
+  beforeCommit?: BeforeCommit
 ): Promise<ReviewThread> {
   return changeThread(root, id, storageDir, (current) => {
     if (!current) throw new Error(`Thread not found: ${id}`)
     return update(current)
-  })
+  }, beforeCommit)
 }
 
 export async function deleteThreadFromDisk(
   root: string,
   id: string,
   storageDir = DEFAULT_STORAGE_DIR,
-  beforeDelete?: (current: ReviewThread) => void
+  beforeDelete?: (current: ReviewThread) => void,
+  beforeCommit?: BeforeCommit
 ): Promise<void> {
   await changeThread(root, id, storageDir, (current) => {
     if (current) beforeDelete?.(current)
     return null
+  }, beforeCommit)
+}
+
+// A two-way union is lossless for independent additions. Timestamps do not
+// establish which edit a reviewer intended to keep when the same field diverges.
+function requireSafeUnion(a: ReviewThread, b: ReviewThread) {
+  const conflict = () => {
+    throw Object.assign(new Error('Both sides changed the same review content. Resolve the file manually.'), {
+      code: 'manual_merge'
+    })
+  }
+  if (a.body !== b.body || a.filePath !== b.filePath || a.createdAt !== b.createdAt ||
+      JSON.stringify(a.author) !== JSON.stringify(b.author) ||
+      JSON.stringify(a.anchor) !== JSON.stringify(b.anchor)) conflict()
+  const replies = new Map(a.replies.map(r => [r.id, r]))
+  if (JSON.stringify(a.review) !== JSON.stringify(b.review)) conflict()
+  const removedA = new Set(a.deletedReplyIds)
+  const removedB = new Set(b.deletedReplyIds)
+  for (const reply of b.replies) {
+    const existing = replies.get(reply.id)
+    if (!reply.deleted && removedA.has(reply.id)) conflict()
+    if (existing && (existing.body !== reply.body || existing.parentId !== reply.parentId ||
+        existing.deleted !== reply.deleted || existing.createdAt !== reply.createdAt ||
+        JSON.stringify(existing.author) !== JSON.stringify(reply.author))) conflict()
+  }
+  if (a.replies.some(r => !r.deleted && removedB.has(r.id))) conflict()
+  // A single branch may have added a status transition. Conflicting decisions
+  // from both branches cannot be ordered by comparing their local clocks.
+  const events = new Map(a.statusHistory.map(e => [e.id, e]))
+  const otherIds = new Set(b.statusHistory.map(e => e.id))
+  const aOnly = a.statusHistory.some(e => !otherIds.has(e.id))
+  const bOnly = b.statusHistory.some(e => !events.has(e.id))
+  if (a.status !== b.status && aOnly === bOnly) conflict()
+  for (const side of [a, b]) {
+    const last = side.statusHistory.at(-1)
+    if (last && (last.action === 'resolved') !== (side.status === 'resolved')) conflict()
+  }
+  for (const event of b.statusHistory) {
+    const existing = events.get(event.id)
+    if (existing && JSON.stringify(existing) !== JSON.stringify(event)) conflict()
+  }
+}
+
+function prepareMerge(raw: string, threadId: string, expectedVersion?: string) {
+  const version = createHash('sha256').update(raw).digest('hex')
+  if (expectedVersion !== undefined && version !== expectedVersion) {
+    throw Object.assign(new Error('Conflict changed. Preview the file again.'), { code: 'conflict' })
+  }
+  const name = threadId + '.json'
+  const sides = parseConflictSides(raw)
+  if (!sides) throw new Error(`No valid Git conflict markers found in ${name}`)
+  const ours = decodeThread(sides.ours, name)
+  const theirs = decodeThread(sides.theirs, name)
+  requireSafeUnion(ours, theirs)
+  return { thread: mergeReviewThreads(ours, theirs), version }
+}
+
+export async function previewConflictFileOnDisk(root: string, threadId: string, storageDir = DEFAULT_STORAGE_DIR) {
+  const path = getThreadFilePath(root, threadId, storageDir)
+  await checkStorage(root, storageDir)
+  const raw = await readIfPresent(path)
+  if (raw === null) throw new Error(`Thread not found: ${threadId}`)
+  return prepareMerge(raw, threadId)
+}
+
+export async function resolveConflictFileOnDisk(
+  root: string,
+  threadId: string,
+  storageDir = DEFAULT_STORAGE_DIR,
+  expectedVersion?: string,
+  beforeCommit?: BeforeCommit
+): Promise<ReviewThread> {
+  const path = getThreadFilePath(root, threadId, storageDir)
+  await checkStorage(root, storageDir)
+  return withThreadLock(path, async () => {
+    const raw = await readIfPresent(path)
+    if (raw === null) throw new Error(`Thread not found: ${threadId}`)
+    const { thread: merged } = prepareMerge(raw, threadId, expectedVersion)
+    await commitChange(path, raw, merged, beforeCommit)
+    return merged
   })
 }
 

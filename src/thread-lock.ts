@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, readdir, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, rm, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 function hasCode(err: unknown, code: string): boolean {
@@ -10,10 +10,12 @@ function hasCode(err: unknown, code: string): boolean {
 // directory: another process may have acquired it while we were inspecting it.
 async function recoverAbandonedLock(dir: string): Promise<void> {
   try {
+    const info = await lstat(dir)
+    if (!info.isDirectory()) return
     const files = await readdir(dir)
     if (!files.length) {
       // A process may be between mkdir and writing its marker.
-      if (Date.now() - (await stat(dir)).mtimeMs < 30_000) return
+      if (Date.now() - info.mtimeMs < 30_000) return
     } else {
       const match = /^(\d+)-[a-f0-9]+$/.exec(files[0])
       if (files.length !== 1 || !match) return

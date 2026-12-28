@@ -1,5 +1,7 @@
 declare const process: {
   env: Record<string, string | undefined>
+  platform: string
+  getuid?: () => number
   pid: number
   kill(pid: number, signal: 0): boolean
 }
@@ -33,7 +35,16 @@ declare module 'node:fs/promises' {
   export interface Stats {
     readonly size: number
     readonly mtimeMs: number
+    readonly uid: number
+    readonly mode: number
+    isFile(): boolean
+    isDirectory(): boolean
+    isSocket(): boolean
+    isSymbolicLink(): boolean
   }
+  export function lstat(path: string): Promise<Stats>
+  export function realpath(path: string): Promise<string>
+  export function symlink(target: string, path: string): Promise<void>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function mkdtemp(prefix: string): Promise<string>
   export function readdir(path: string): Promise<string[]>
@@ -59,6 +70,18 @@ declare module 'node:path' {
 
 declare module 'node:os' {
   export function tmpdir(): string
+  export function homedir(): string
+}
+
+declare module 'node:net' {
+  export interface Socket {
+    setEncoding(encoding: 'utf8'): void
+    once(event: 'error' | 'close' | 'connect', handler: () => void): void
+    on(event: 'data', handler: (chunk: string) => void): void
+    write(message: string): void
+    destroy(): void
+  }
+  export function createConnection(endpoint: string): Socket
 }
 
 declare module 'node:child_process' {

@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "git-review-notes",
   "name": "Git Review Notes / Git 协作批注",
-  "version": "0.1.0",
-  "description": "Review Markdown with inline comments and threaded replies, then share the discussion through Git. 在 Markdown 中划词批注、逐条回复和解决问题，通过 Git 共享讨论。",
+  "version": "0.6.0",
+  "description": "Collaborate on Markdown review notes right in Orca's native editor and share discussions through Git. 在 Orca 原生 Markdown 编辑器中划词批注、在侧边栏多级回复与管理状态，通过 Git 共享讨论。",
   "author": {
     "name": "yanhaizhe",
     "url": "https://github.com/yanhaizhe"
@@ -15,39 +15,14 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Git Review Notes shows a highlighted passage in a Markdown document and a threaded discussion in the margin."
+    "alt": "Git Review Notes shows collaborative review notes in Orca's Markdown workflow."
   },
-  "screenshots": [
-    {
-      "path": "assets/reader-light.png",
-      "theme": "light",
-      "alt": "浅色阅读器中，示例设计文档的三处高亮对应右侧的批注卡片，第一条展开了两级回复。",
-      "caption": "点击高亮查看讨论，点击批注中的引文回到原文。"
-    },
-    {
-      "path": "assets/reader-dark.png",
-      "theme": "dark",
-      "alt": "The dark reader shows three comments on a sample search proposal, including nested replies and a resolved thread.",
-      "caption": "Open threads are highlighted in gold. Resolved passages have a green dotted underline."
-    }
-  ],
   "engines": {
     "orca": ">=1.4.248"
   },
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
-    "customEditors": [
-      {
-        "id": "md-review-viewer",
-        "title": "Git 协作批注阅读器 / Git Review Reader",
-        "extensions": [".md", ".markdown"],
-        "entry": "editor/index.html",
-        "priority": "option",
-        "contentKind": "text",
-        "frame": "isolated"
-      }
-    ],
     "panels": [
       {
         "id": "review-notes-panel",
@@ -82,7 +57,7 @@
       {
         "key": "language",
         "title": "界面语言 / Language",
-        "description": "控制协作批注阅读器与侧边栏面板的显示语言。 Language for the review reader and sidebar panel.",
+        "description": "控制侧边栏面板和原生卡片摘要的显示语言。 Language for the review panel and native note summaries.",
         "type": "string",
         "enum": ["auto", "zh-CN", "en"],
         "enumLabels": ["跟随 Orca / Follow Orca", "简体中文", "English"],
@@ -113,9 +88,23 @@
         "placeholder": "Auto (git config user.email)"
       },
       {
+        "key": "allowAgentLaunch",
+        "title": "允许从预览启动 AI 助手 / Allow agent launch after preview",
+        "description": "默认关闭。启动将把已确认的任务发送给所选助手，其工作区权限由助手配置决定。 Off by default. The chosen agent receives the approved prompt and runs with its own workspace permissions.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "omitAuthorEmail",
+        "title": "不写入作者邮箱 / Omit author email",
+        "description": "仅影响新写入的作者和操作人信息。已有记录保持不变。 Omit email from newly recorded actions. Existing records stay unchanged.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "showResolvedInEditor",
-        "title": "阅读器显示已解决批注 / Show resolved highlights in reader",
-        "description": "在 Markdown 协作阅读器中保留已解决批注的淡色高亮。 Keep subtle highlights for resolved threads in the reader.",
+        "title": "原文显示已解决批注 / Show resolved cards in editor",
+        "description": "在 Orca 原生 Markdown 编辑器中继续显示已解决的 Git 批注卡片。 Keep resolved Git review cards visible in Orca's native Markdown editor.",
         "type": "boolean",
         "default": true
       }
@@ -127,6 +116,9 @@
     },
     {
       "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:launch"
     },
     {
       "kind": "storage:own"

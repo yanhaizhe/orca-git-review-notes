@@ -83,11 +83,39 @@ function prefixSimilarity(a: string, b: string): number {
   return matched / Math.max(a.length, b.length)
 }
 
-function normalizeWithMap(input: string): { normalized: string; indexMap: number[] } {
+// Only remove balanced inline delimiters as a last resort. Source offsets
+// always refer to the original Markdown, including after collapsed spaces.
+function normalizeWithMap(input: string, rendered = false) {
+  // When a selection spans an entire formatted run at either edge, include
+  // its paired markers as well. Avoid a dangling ** or ](url) in a proposal.
+  const opening = new Map<number, { start: number; until: number }>()
+  const closing = new Map<number, { from: number; end: number }>()
+  const skip = rendered ? new Uint8Array(input.length) : null
+  if (skip) {
+    // Ordinary inline links keep their visible label and map back to source offsets.
+    for (const link of input.matchAll(/(?<![!\\])\[([^\[\]\r\n]+)\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)/g)) {
+      const from = link.index + 1
+      const until = from + link[1].length
+      opening.set(from, { start: link.index, until })
+      closing.set(until, { from, end: link.index + link[0].length })
+      skip[link.index] = 1
+      skip.fill(1, link.index + 1 + link[1].length, link.index + link[0].length)
+    }
+    for (const span of input.matchAll(/(?<!\\)(\*\*|__|~~|`)(?=\S)([^\n\r]+?)(?<![\s\\])\1/g)) {
+      const start = span.index
+      const end = start + span[0].length
+      const width = span[1].length
+      opening.set(start + width, { start, until: end - width })
+      closing.set(end - width, { from: start + width, end })
+      skip.fill(1, start, start + width)
+      skip.fill(1, end - width, end)
+    }
+  }
   let normalized = ''
   const indexMap: number[] = []
   let prevWasSpace = false
   for (let i = 0; i < input.length; i++) {
+    if (skip?.[i]) continue
     const ch = input[i]
     if (/\s/.test(ch)) {
       if (!prevWasSpace && normalized.length > 0) {
@@ -105,13 +133,14 @@ function normalizeWithMap(input: string): { normalized: string; indexMap: number
     normalized = normalized.slice(0, -1)
     indexMap.pop()
   }
-  return { normalized, indexMap }
+  return { normalized, indexMap, opening, closing }
 }
 
 /** The line index and optional whitespace map are shared by every annotation in a document. */
-export function createAnchorLocator(text: string) {
+export function createAnchorLocator(text: string, digest?: () => string) {
   const lines = buildLineStarts(text)
   let normalizedText: ReturnType<typeof normalizeWithMap> | undefined
+  let renderedText: ReturnType<typeof normalizeWithMap> | undefined
 
   function match(start: number, end: number, confidence: AnchorMatchResult['confidence']): AnchorMatchResult {
     return {
@@ -124,7 +153,7 @@ export function createAnchorLocator(text: string) {
     }
   }
 
-  return (anchor: TextAnchor): AnchorMatchResult => {
+  return (anchor: TextAnchor, onCandidate?: (start: number, end: number) => void): AnchorMatchResult => {
     const exact = anchor.exact
     const line = Math.max(1, anchor.startLine || 1)
     if (!exact) {
@@ -132,59 +161,66 @@ export function createAnchorLocator(text: string) {
       return match(lines[index], lines[index + 1] === undefined ? text.length : lines[index + 1] - 1, 'line-fallback')
     }
 
-    // Even a complete prefix/quote/suffix can occur repeatedly (templates, tables).
-    // Prefer the original line and column among equal contextual matches.
-    function proximity(start: number): number {
+    // A nearby line is a useful suggestion, but cannot disambiguate a repeated
+    // passage by itself. Only a unique context or a verified occurrence can.
+    const prefix = (anchor.prefix ?? '').slice(-CONTEXT_WINDOW)
+    const suffix = (anchor.suffix ?? '').slice(0, CONTEXT_WINDOW)
+    const confirmed = anchor.confirmedDigest && anchor.confirmedDigest === digest?.()
+      ? (lines[line - 1] ?? -1) + (anchor.startColumn ?? 1) - 1 : -1
+    let best = -1
+    let bestEnd = -1
+    let context = -1
+    let nearest = Infinity
+    let ties = 0
+    let hits = 0
+    function consider(start: number, end: number) {
+      onCandidate?.(start, end)
+      hits++
+      const before = text.slice(Math.max(0, start - prefix.length), start)
+      const after = text.slice(end, end + suffix.length)
+      const weight = start === confirmed ? 3 :
+        suffixSimilarity(before, prefix) + prefixSimilarity(after, suffix)
+      if (weight < context) return
       const actualLine = offsetToLine(lines, start)
       const column = start - lines[actualLine - 1] + 1
       const delta = anchor.startColumn ? Math.abs(anchor.startColumn - column) : 0
-      return 1 / (1 + Math.abs(actualLine - line) * 0.15 + 0.12 * delta / (delta + 10))
-    }
-
-    const prefix = anchor.prefix ?? ''
-    const suffix = anchor.suffix ?? ''
-    const combined = prefix + exact + suffix
-    let best = -1
-    let score = -1
-    if (prefix || suffix) {
-      for (let pos = text.indexOf(combined); pos >= 0; pos = text.indexOf(combined, pos + 1)) {
-        const start = pos + prefix.length
-        const rank = proximity(start)
-        if (rank > score) {
-          best = start
-          score = rank
-          if (score === 1) break
-        }
+      const distance = Math.abs(actualLine - line) + delta / (delta + 1)
+      ties = weight > context ? 1 : ties + 1
+      if (weight > context || distance < nearest) {
+        context = weight
+        best = start
+        bestEnd = end
+        nearest = distance
       }
-      if (best >= 0) return match(best, best + exact.length, 'exact')
     }
 
-    let hits = 0
     for (let pos = text.indexOf(exact); pos >= 0; pos = text.indexOf(exact, pos + 1)) {
-      hits++
-      const before = text.slice(Math.max(0, pos - CONTEXT_WINDOW), pos)
-      const after = text.slice(pos + exact.length, pos + exact.length + CONTEXT_WINDOW)
-      const rank = 2.5 * (suffixSimilarity(before, prefix) + prefixSimilarity(after, suffix)) + proximity(pos)
-      if (rank > score) {
-        best = pos
-        score = rank
-      }
+      consider(pos, pos + exact.length)
     }
-    if (best >= 0) return match(best, best + exact.length, hits === 1 && !prefix && !suffix ? 'exact' : 'context')
+    if (hits) {
+      const full = context >= (prefix ? 1 : 0) + (suffix ? 1 : 0)
+      return match(best, bestEnd, ties > 1 ? 'ambiguous' :
+        full && (hits === 1 || prefix || suffix || best === confirmed) ? 'exact' : 'context')
+    }
 
     const needle = normalizeWithMap(exact).normalized
     if (needle.length >= 2) {
-      normalizedText ??= normalizeWithMap(text)
-      const { normalized, indexMap } = normalizedText
-      for (let pos = normalized.indexOf(needle); pos >= 0; pos = normalized.indexOf(needle, pos + 1)) {
-        const rank = proximity(indexMap[pos])
-        if (rank > score) {
-          best = pos
-          score = rank
-          if (score === 1) break
+      const findNormalized = ({ normalized, indexMap, opening, closing }: ReturnType<typeof normalizeWithMap>) => {
+        for (let pos = normalized.indexOf(needle); pos >= 0; pos = normalized.indexOf(needle, pos + 1)) {
+          let start = indexMap[pos]
+          let end = indexMap[pos + needle.length - 1] + 1
+          for (let span = opening.get(start); span && end >= span.until; span = opening.get(start)) start = span.start
+          for (let span = closing.get(end); span && start <= span.from; span = closing.get(end)) end = span.end
+          consider(start, end)
         }
+        return hits ? match(best, bestEnd, ties > 1 ? 'ambiguous' : 'normalized') : null
       }
-      if (best >= 0) return match(indexMap[best], indexMap[best + needle.length - 1] + 1, 'normalized')
+      const whitespace = findNormalized(normalizedText ??= normalizeWithMap(text))
+      if (whitespace) return whitespace
+      if (/\*\*|__|~~|`|\]\(/.test(text)) {
+        const rendered = findNormalized(renderedText ??= normalizeWithMap(text, true))
+        if (rendered) return rendered
+      }
     }
     return {
       matched: false,

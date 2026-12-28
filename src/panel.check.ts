@@ -2,7 +2,9 @@ import { defineCheck } from 'orca/testing'
 import type { WorkspaceSnapshot } from './types'
 
 const sampleSnapshot: WorkspaceSnapshot = {
+  nativeReview: { enabled: true, shown: 2, edited: 0 },
   issues: [],
+  gitStatusByThread: { thr_20261228_demo0001: 'untracked' },
   workspaceId: 'ws-demo',
   workspaceName: 'docs-repo',
   workspacePath: '/tmp/docs-repo',
@@ -95,7 +97,8 @@ const sampleSnapshot: WorkspaceSnapshot = {
           id: 'evt_20261227_0002',
           action: 'resolved',
           by: { name: 'yanhaizhe' },
-          at: '2026-12-27T11:00:00.000Z'
+          at: '2026-12-27T11:00:00.000Z',
+          note: '已在 README 中补充目录说明'
         }
       ]
     }
@@ -103,6 +106,103 @@ const sampleSnapshot: WorkspaceSnapshot = {
 }
 
 export default defineCheck({
+  'proposal-review': {
+    theme: 'light',
+    requests: {
+      'notes.getSnapshot': (): WorkspaceSnapshot => ({
+        ...sampleSnapshot, language: 'en',
+        threads: sampleSnapshot.threads.map((thread, i) => ({
+          ...thread, schemaVersion: 2, staleSuggestionIds: i ? ['sug_' + i] : [],
+          review: {
+            updatedAt: thread.updatedAt,
+            suggestions: [{
+              id: 'sug_' + i, by: thread.author, at: thread.updatedAt, binding: 'a'.repeat(64),
+              original: thread.anchor.exact, replacement: 'One JSON file per review thread',
+              reason: 'Clarify the file layout', status: 'proposed', origin: i ? 'reviewer' : 'ai'
+            }]
+          }
+        }))
+      })
+    }
+  },
+  'review-inbox': {
+    theme: 'dark',
+    requests: {
+      'notes.getSnapshot': (): WorkspaceSnapshot => ({
+        ...sampleSnapshot,
+        threads: sampleSnapshot.threads.map((thread, i) => ({
+          ...thread, schemaVersion: 2, review: {
+            updatedAt: thread.updatedAt,
+            triage: [{
+              id: 'evt_assigned_' + i, at: thread.updatedAt, by: thread.author,
+              category: i ? 'question' : 'blocker', assignee: i ? null : sampleSnapshot.currentAuthor
+            }]
+          }
+        }))
+      })
+    }
+  },
+  'source-review': {
+    theme: 'light',
+    requests: {
+      'notes.getSnapshot': (): WorkspaceSnapshot => ({
+        ...sampleSnapshot, scanTruncated: true, missingFiles: ['docs/old.md'],
+        threads: sampleSnapshot.threads.map((thread, index) => ({
+          ...thread, currentLocation: {
+            startLine: 17, endLine: 17, confidence: index === 0 ? 'ambiguous' : 'orphaned'
+          }
+        })),
+        gitChanges: [{ id: sampleSnapshot.threads[0].id, code: 'MM',
+          path: '.orca-reviews/threads/thr_20261228_demo0001.json', staged: true, unstaged: true, status: 'modified' }]
+      })
+    }
+  },
+  'large-review': {
+    theme: 'light',
+    requests: {
+      'notes.getSnapshot': (): WorkspaceSnapshot => {
+        const first = sampleSnapshot.threads[0]
+        const threads = Array.from({ length: 520 }, (_, index) => ({
+          ...first, id: 'thr_review_' + index, body: first.body + ' #' + (index + 1),
+          filePath: 'docs/design-' + (index % 300) + '.md', author: { name: 'Reviewer ' + index },
+          replies: Array.from({ length: 10 }, (_, n) => ({
+            ...first.replies[0], id: 'rep_' + index + '_' + n, body: 'Reply ' + (n + 1)
+          }))
+        }))
+        return {
+          ...sampleSnapshot,
+          nativeReview: { enabled: true, shown: threads.length, edited: 0 },
+          gitStatusByThread: { thr_review_0: 'staged', thr_review_1: 'ignored' },
+          threads,
+          counts: { total: threads.length, open: threads.length, resolved: 0, replies: threads.length * 10 },
+          authors: threads.map(thread => thread.author.name),
+          markdownFiles: threads.slice(0, 300).map((thread, index) => ({
+            ...sampleSnapshot.markdownFiles[0], relativePath: thread.filePath,
+            fileName: 'design-' + index + '.md', openCount: index < 220 ? 2 : 1, resolvedCount: 0
+          }))
+        }
+      }
+    }
+  },
+  'native-recovery': {
+    theme: 'dark',
+    requests: {
+      'notes.getSnapshot': (): WorkspaceSnapshot => ({
+        ...sampleSnapshot,
+        language: 'en',
+        nativeReview: {
+          enabled: true, shown: 0, edited: 2,
+          editedThreads: sampleSnapshot.threads.map((thread, index) => ({
+            threadId: thread.id, filePath: thread.filePath, editVersion: 'local_' + index,
+            blocked: index === 0 ? 'truncated' : 'unavailable'
+          }))
+        },
+        issues: [{ path: '.orca-reviews/threads/thr_conflict.json', reason: 'invalidJson', conflict: true }],
+        missingFiles: ['docs/old-design.md'],
+        gitStatusByThread: { thr_20261228_demo0001: 'unmerged', thr_deleted: 'deleted' }
+      })
+    }
+  },
   'populated-light': {
     theme: 'light',
     requests: {
@@ -120,6 +220,7 @@ export default defineCheck({
     requests: {
       'notes.getSnapshot': () => ({
         ...sampleSnapshot,
+        nativeReview: { enabled: false, shown: 0, edited: 0 },
         threads: [],
         authors: [],
         counts: { total: 0, open: 0, resolved: 0, replies: 0 }
@@ -129,15 +230,18 @@ export default defineCheck({
   'no-workspace': {
     theme: 'dark',
     requests: {
-      'notes.getSnapshot': () => ({
-        ...sampleSnapshot,
-        workspaceId: null,
-        workspacePath: null,
-        threads: [],
-        markdownFiles: [],
-        authors: [],
-        counts: { total: 0, open: 0, resolved: 0, replies: 0 }
-      })
+      'notes.getSnapshot': () => {
+        const { nativeReview: _native, gitStatusByThread: _git, ...rest } = sampleSnapshot
+        return {
+          ...rest,
+          workspaceId: null,
+          workspacePath: null,
+          threads: [],
+          markdownFiles: [],
+          authors: [],
+          counts: { total: 0, open: 0, resolved: 0, replies: 0 }
+        }
+      }
     }
   }
 })
