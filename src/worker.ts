@@ -22,7 +22,6 @@ import type {
   NotesChangedEvent,
   OpenDocumentInput,
   ResolveConflictInput,
-  ResolveNativeEditInput,
   SetStatusInput,
   UpdateReplyInput,
   UpdateThreadInput,
@@ -103,7 +102,6 @@ interface PluginSettingsSnapshot {
   authorEmail: string
   allowAgentLaunch: boolean
   omitAuthorEmail: boolean
-  showResolvedInEditor: boolean
 }
 
 const stopWatchers = new Set<() => void>()
@@ -169,8 +167,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         authorName: typeof all.authorName === 'string' ? all.authorName.trim() : '',
         authorEmail: typeof all.authorEmail === 'string' ? all.authorEmail.trim() : '',
         allowAgentLaunch: all.allowAgentLaunch === true,
-        omitAuthorEmail: all.omitAuthorEmail === true,
-        showResolvedInEditor: all.showResolvedInEditor !== false
+        omitAuthorEmail: all.omitAuthorEmail === true
       }
     } catch (err) {
       if (required) throw err
@@ -180,8 +177,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         authorName: '',
         authorEmail: '',
         allowAgentLaunch: false,
-        omitAuthorEmail: false,
-        showResolvedInEditor: true
+        omitAuthorEmail: false
       }
     }
   }
@@ -265,7 +261,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       dir: cfg.storageDir,
       branch: ws.branch,
       language,
-      showResolved: cfg.showResolvedInEditor,
       getAuthor: () => readGitInfo(root, cfg),
       checkActive: activeGuard(ws, cfg, version)
     }
@@ -439,7 +434,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function refreshStatusBarAndNotify(event: NotesChangedEvent): Promise<void> {
-    native.schedule()
+    if (event.reason === 'workspace') native.schedule()
     const version = revision
     const [ws, cfg] = await Promise.all([resolveActiveWorkspace(), readSettings()])
     if (version === revision) watcher.follow(ws.workspacePath, cfg.storageDir)
@@ -475,7 +470,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         headCommit,
         language,
         languageSetting,
-        showResolvedInEditor: cfg.showResolvedInEditor,
         issues: [],
         threads: [],
         markdownFiles: [],
@@ -495,7 +489,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ws.kind === 'worktree' && ws.workspaceId && ['darwin', 'linux'].includes(process.platform)
         ? await native
             .status({ workspaceId: ws.workspaceId, root: ws.workspacePath, dir: cfg.storageDir })
-            .catch(() => ({ enabled: false, shown: 0, edited: 0, unavailable: true }))
+            .catch(() => ({ enabled: false, imported: 0, unavailable: true }))
         : undefined
 
     const authorSet = new Set<string>()
@@ -532,7 +526,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       headCommit,
       language,
       languageSetting,
-      showResolvedInEditor: cfg.showResolvedInEditor,
       threads,
       markdownFiles,
       authors: Array.from(authorSet).sort((a, b) => a.localeCompare(b)),
@@ -594,22 +587,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     const ctx = await nativeTarget(input, caller.panel.surface)
     if (typeof input.enabled !== 'boolean') throw makeHostError('invalid_params', 'Invalid toggle')
     return native.set(ctx, input.enabled)
-  })
-
-  orca.panels.handle('notes.readNativeEdit', async (input, caller) => {
-    const ctx = await nativeTarget(input, caller.panel.surface)
-    if (!isValidThreadId(input.threadId) || !input.expectedEdit) {
-      throw makeHostError('invalid_params', t(ctx.language, 'nativeEditChanged'))
-    }
-    return native.readEdit(ctx, input.threadId, input.expectedEdit)
-  })
-
-  orca.panels.handle('notes.resolveNativeEdit', async (input: ResolveNativeEditInput, caller) => {
-    const ctx = await nativeTarget(input, caller.panel.surface)
-    if ((input.action !== 'push' && input.action !== 'restore') || !isValidThreadId(input.threadId)) {
-      throw makeHostError('invalid_params', t(ctx.language, 'nativeEditChanged'))
-    }
-    return native.resolveEdit(ctx, input.threadId, input.action, input.expectedEdit)
   })
 
   orca.panels.handle('notes.createThread', (input: CreateThreadInput) => {
@@ -674,10 +651,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }, checkActive)
       const event = { reason, filePath: thread.filePath, threadId: thread.id }
       if (reason === 'status') await refreshStatusBarAndNotify(event)
-      else {
-        native.schedule()
-        notifyPanels(event)
-      }
+      else notifyPanels(event)
       return { thread }
     })
   }
@@ -819,7 +793,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('notes.applyAI', (input, caller) => serialize(async () => {
     const context = await aiContext(input, caller.panel)
     const thread = await ai.apply(context, input.token, input.confirmed, input.result)
-    native.schedule()
     notifyPanels({ reason: 'updated', threadId: thread.id, filePath: thread.filePath })
     return { thread }
   }))
@@ -835,7 +808,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     return serialize(async () => {
       const { ws, cfg, author, checkActive } = await requireWorkspace(input)
       const thread = await change({ root: ws.workspacePath, dir: cfg.storageDir, author, checkActive })
-      native.schedule()
       notifyPanels({ reason: 'updated', threadId: thread.id, filePath: thread.filePath })
       return { thread }
     })
@@ -961,6 +933,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.settings.onDidChange(() => {
     revision++
     ai.reset()
+    native.schedule()
     gitInfoCache = null
     void refreshStatusBarAndNotify({ reason: 'external' })
   })

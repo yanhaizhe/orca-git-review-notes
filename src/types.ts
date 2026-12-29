@@ -110,16 +110,9 @@ export interface ThreadReadIssue {
 
 export type ThreadGitStatus = 'untracked' | 'modified' | 'staged' | 'deleted' | 'ignored' | 'unmerged'
 
-export interface NativeEditedThread {
-  threadId: string
-  filePath: string
-  editVersion?: string
-  blocked?: 'changed' | 'truncated' | 'unavailable' | 'summary'
-}
-
 export interface NativeSkippedImport {
   filePath: string
-  reason: 'tooLarge' | 'symlink' | 'invalidPath' | 'unreadable'
+  reason: 'tooLarge' | 'symlink' | 'invalidPath' | 'unreadable' | 'cannotSave'
 }
 
 export interface ReplyTreeNode {
@@ -173,13 +166,10 @@ export interface WorkspaceMarkdownFile {
 
 export interface NativeReviewStatus {
   enabled: boolean
-  shown: number
-  edited: number
-  editedThreads?: NativeEditedThread[]
+  imported: number
   skippedImports?: NativeSkippedImport[]
   disabledReason?: 'storageDirChanged'
   unavailable?: boolean
-  cleanupPending?: boolean
 }
 
 export interface WorkspaceSnapshot {
@@ -199,7 +189,6 @@ export interface WorkspaceSnapshot {
   headCommit: string | null
   language: ResolvedLanguage
   languageSetting: LanguageSetting
-  showResolvedInEditor: boolean
   threads: ReviewThread[]
   markdownFiles: WorkspaceMarkdownFile[]
   authors: string[]

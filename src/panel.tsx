@@ -84,7 +84,6 @@ import {
   replyExcerpt
 } from './thread-model'
 import type {
-  NativeEditedThread,
   NativeSkippedImport,
   ResolvedLanguage,
   ReviewThread,
@@ -109,7 +108,6 @@ const searchQueryAtom = atom<string>('searchQuery', '')
 const onlyUncommittedAtom = atom<boolean>('onlyUncommitted', false)
 
 const deleteTargetAtom = atom<{ threadId: string; replyId?: string; version: string } | null>('deleteTarget', null)
-const nativePreviewAtom = atom<{ threadId: string; version: string; body: string } | null>('nativePreview', null)
 const mergePreviewAtom = atom<{ path: string; version: string; thread: ReviewThread } | null>('mergePreview', null)
 
 const activeTextAtom = atom<string | null>('activeText', null)
@@ -119,6 +117,7 @@ function skipReasonKey(reason: NativeSkippedImport['reason']): MessageKey {
   if (reason === 'tooLarge') return 'nativeSkipTooLarge'
   if (reason === 'symlink') return 'nativeSkipSymlink'
   if (reason === 'invalidPath') return 'nativeSkipInvalidPath'
+  if (reason === 'cannotSave') return 'nativeSkipCannotSave'
   return 'nativeSkipUnreadable'
 }
 
@@ -160,7 +159,6 @@ function resetWorkspaceState(): void {
   resetProposals()
   resetAI()
   set(mergePreviewAtom, null)
-  set(nativePreviewAtom, null)
   set(newThreadFileAtom, null)
   set(newThreadQuoteAtom, '')
   set(newThreadLineAtom, '1')
@@ -182,11 +180,6 @@ async function refreshSnapshot(rescan = false, signal?: AbortSignal): Promise<vo
     if (!previous || draftKey(previous) !== draftKey(snap)) {
       if (previous) resetWorkspaceState()
       if (snap.workspacePath) resumeDrafts(snap)
-    }
-    const local = read(nativePreviewAtom)
-    if (local && (!snap.nativeReview?.enabled || !snap.nativeReview.editedThreads?.some(item =>
-        item.threadId === local.threadId && item.editVersion === local.version))) {
-      set(nativePreviewAtom, null)
     }
     const preview = read(mergePreviewAtom)
     if (preview && !snap.issues.some(issue => issue.conflict && issue.path === preview.path)) {
@@ -402,47 +395,6 @@ async function setNativeReview(enabled: boolean) {
   }
 }
 
-async function previewNativeEdit(item: NativeEditedThread) {
-  if (!item.editVersion || read(busyAtom)) return
-  set(busyAtom, true)
-  set(errorAtom, null)
-  set(nativePreviewAtom, null)
-  try {
-    const scope = workspaceTarget()
-    const { body } = await plugin.request('notes.readNativeEdit', {
-      ...scope, threadId: item.threadId, expectedEdit: item.editVersion
-    })
-    const snap = read(snapshotAtom)
-    if (snap?.workspaceId === scope.workspaceId && snap.branch === scope.branch &&
-        snap.storageDir === scope.storageDir && snap.nativeReview?.enabled &&
-        snap.nativeReview.editedThreads?.some(n => n.threadId === item.threadId && n.editVersion === item.editVersion)) {
-      set(nativePreviewAtom, { threadId: item.threadId, version: item.editVersion, body })
-    }
-  } catch (err) {
-    set(errorAtom, err instanceof Error ? err.message : String(err))
-  } finally {
-    set(busyAtom, false)
-  }
-}
-
-async function handleResolveNativeEdit(item: NativeEditedThread, action: 'push' | 'restore'): Promise<void> {
-  if (read(busyAtom)) return
-  set(busyAtom, true)
-  set(errorAtom, null)
-  try {
-    await plugin.request('notes.resolveNativeEdit', {
-      ...workspaceTarget(), threadId: item.threadId, action,
-      ...(item.editVersion ? { expectedEdit: item.editVersion } : {})
-    })
-    set(nativePreviewAtom, null)
-    await refreshSnapshot(false)
-  } catch (err) {
-    set(errorAtom, err instanceof Error ? err.message : String(err))
-  } finally {
-    set(busyAtom, false)
-  }
-}
-
 async function handleResolveConflict(path: string, expectedVersion?: string): Promise<void> {
   if (read(busyAtom)) return
   set(busyAtom, true)
@@ -622,7 +574,7 @@ function renderEditForm(snapshot: WorkspaceSnapshot, lang: ResolvedLanguage, ori
   )
 }
 
-function renderBodyContent(body: string, key: string, plain = false) {
+function renderBodyContent(body: string, key: string) {
   if (body.length > 1000) {
     const lang = currentLang(read(snapshotAtom))
     const expanded = read(activeTextAtom) === key
@@ -637,7 +589,7 @@ function renderBodyContent(body: string, key: string, plain = false) {
       </Stack>
     )
   }
-  return !plain && /[`*_[\]#>\n]|https?:\/\//.test(body) ? <Markdown content={body} /> : <Text size="sm">{body}</Text>
+  return /[`*_[\]#>\n]|https?:\/\//.test(body) ? <Markdown content={body} /> : <Text size="sm">{body}</Text>
 }
 
 function clearFilters() {
@@ -652,68 +604,6 @@ function clearFilters() {
   set(authorFilterAtom, ALL_FILTER)
   set(searchQueryAtom, '')
   set(onlyUncommittedAtom, false)
-}
-
-const nativeBlockMessage: Record<NonNullable<NativeEditedThread['blocked']>, MessageKey> = {
-  changed: 'nativeEditChanged', unavailable: 'nativeSourceMissing',
-  summary: 'nativeSummaryReadOnly', truncated: 'nativeSummaryReadOnly'
-}
-
-function renderNativeEdit(item: NativeEditedThread, snapshot: WorkspaceSnapshot, lang: ResolvedLanguage) {
-  const busy = read(busyAtom)
-  const preview = read(nativePreviewAtom)
-  const open = preview && preview.threadId === item.threadId && preview.version === item.editVersion
-  const thread = open ? snapshot.threads.find(th => th.id === item.threadId) : undefined
-  const canRestore = item.blocked !== 'unavailable' && Boolean(item.editVersion)
-  return (
-    <Stack key={item.editVersion ?? item.threadId} gap="xs">
-      <Text size="xs" muted truncate>{item.filePath} · {item.threadId}</Text>
-      {item.blocked ? <Text size="xs" tone="warning">{t(lang, nativeBlockMessage[item.blocked])}</Text> : null}
-      <Row gap="xs" wrap>
-        {item.editVersion ? (
-          <Button size="xs" variant="ghost" disabled={busy}
-            onPress={() => open ? set(nativePreviewAtom, null) : void previewNativeEdit(item)}>
-            {t(lang, open ? 'closePreview' : 'nativeCheck')}
-          </Button>
-        ) : null}
-        <Button size="xs" variant="outline" tone="accent" disabled={busy || Boolean(item.blocked)}
-          onPress={() => void handleResolveNativeEdit(item, 'push')}>
-          {t(lang, 'nativePushEdit')}
-        </Button>
-        {!open ? (
-          <Button size="xs" variant="ghost" disabled={busy || !canRestore}
-            onPress={() => void previewNativeEdit(item)}>
-            {t(lang, 'nativeRestoreCard')}
-          </Button>
-        ) : null}
-      </Row>
-      {open ? (
-        <Stack gap="xs">
-          <Text size="xs" weight="medium">{t(lang, 'nativeLocal')}</Text>
-          {renderBodyContent(preview.body, 'local:' + preview.version, true)}
-          <Button size="xs" disabled={busy}
-            onPress={() => void saveCopy(item.threadId + '-local', preview.body)}>
-            {t(lang, 'nativeBackup')}
-          </Button>
-          {thread ? (
-            <Stack gap="xs">
-              <Text size="xs" weight="medium">{t(lang, 'nativeGitBody')}</Text>
-              {renderBodyContent(thread.body, 'original:' + preview.version, true)}
-            </Stack>
-          ) : null}
-          {canRestore ? (
-            <Stack gap="xs">
-              <Text size="xs" tone="warning">{t(lang, 'nativeReplacement')}</Text>
-              <Button size="xs" variant="outline" tone="danger" disabled={busy}
-                onPress={() => void handleResolveNativeEdit(item, 'restore')}>
-                {t(lang, 'nativeConfirm')}
-              </Button>
-            </Stack>
-          ) : null}
-        </Stack>
-      ) : null}
-    </Stack>
-  )
 }
 
 function replyPage(thread: ReviewThread, lang: ResolvedLanguage, unread?: Set<string>) {
@@ -1142,7 +1032,6 @@ export default function ReviewNotesPanel() {
   const missing = pageOf(missingFiles, 'missing', 2, lang)
   const preview = read(mergePreviewAtom)
   const issues = pageOf(snapshot.issues ?? [], 'issues', 6, lang)
-  const edited = pageOf(native?.editedThreads ?? [], 'edited', 5, lang)
   const skipped = pageOf(native?.skippedImports ?? [], 'skipped', 6, lang)
 
   return (
@@ -1211,8 +1100,8 @@ export default function ReviewNotesPanel() {
       {native ? (
         <Stack gap="xs">
           <Collapsible
-            title={native.enabled ? t(lang, 'nativeActive', { count: native.shown }) : t(lang, 'nativeTitle')}
-            defaultOpen={!native.enabled && snapshot.counts.total === 0}
+            title={native.enabled ? t(lang, 'nativeActive', { count: native.imported }) : t(lang, 'nativeTitle')}
+            defaultOpen={Boolean(native.unavailable) || (!native.enabled && snapshot.counts.total === 0)}
           >
             <Stack gap="xs">
               <Text size="xs">{t(lang, native.enabled ? 'nativeControls' : 'nativeDetails')}</Text>
@@ -1220,7 +1109,7 @@ export default function ReviewNotesPanel() {
               <Row>
                 <Button
                   size="xs"
-                  disabled={busy || Boolean(native.cleanupPending)}
+                  disabled={busy}
                   variant={native.enabled ? 'outline' : 'solid'}
                   tone={native.enabled ? 'neutral' : 'accent'}
                   onPress={() => void setNativeReview(!native.enabled)}
@@ -1235,18 +1124,6 @@ export default function ReviewNotesPanel() {
             <Text size="xs" tone="warning">{t(lang, 'nativeDisabledStorageChanged')}</Text>
           ) : null}
           {native.unavailable ? <Text size="xs" tone="warning">{t(lang, 'nativeError')}</Text> : null}
-          {native.cleanupPending ? <Text size="xs" tone="warning">{t(lang, 'nativeCleanup')}</Text> : null}
-          {native.enabled && native.edited ? (
-            <Stack gap="xs">
-              <Text size="xs" tone="warning">{t(lang, 'nativeEdited', { count: native.edited })}</Text>
-              {native.editedThreads?.length ? (
-                <Stack gap="xs">
-                  {edited.items.map(item => renderNativeEdit(item, snapshot, lang))}
-                  {edited.controls}
-                </Stack>
-              ) : null}
-            </Stack>
-          ) : null}
           {native.skippedImports?.length ? (
             <Collapsible title={t(lang, 'nativeSkippedTitle', { count: native.skippedImports.length })} defaultOpen>
               <Stack gap="xs">

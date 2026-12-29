@@ -20,7 +20,6 @@ function makeSnapshot(): WorkspaceSnapshot {
     headCommit: 'a1b2c3d',
     language: 'zh-CN',
     languageSetting: 'zh-CN',
-    showResolvedInEditor: true,
     authors: ['alice', 'bob'],
     counts: { total: 2, open: 1, resolved: 1, replies: 1 },
     markdownFiles: [
@@ -200,11 +199,11 @@ test('nested panel replies identify their parent and the composer still submits 
   }
 })
 
-test('rich text toggle binds both actions to the displayed workspace and review folder', async () => {
+test('read-only import toggle binds both actions to the displayed workspace and review folder', async () => {
   const snap = makeSnapshot()
   snap.threads = []
   snap.counts = { total: 0, open: 0, resolved: 0, replies: 0 }
-  snap.nativeReview = { enabled: false, shown: 0, edited: 0 }
+  snap.nativeReview = { enabled: false, imported: 0 }
   const calls: unknown[] = []
   const host = mockHost({
     capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own'],
@@ -212,16 +211,19 @@ test('rich text toggle binds both actions to the displayed workspace and review 
       'notes.getSnapshot': () => ({ ...snap }),
       'notes.setNativeReview': (input) => {
         calls.push(input)
-        snap.nativeReview = { enabled: input.enabled, shown: 0, edited: 0 }
+        snap.nativeReview = { enabled: input.enabled, imported: 0 }
         return snap.nativeReview
       }
     }
   })
   const panel = await mount(panelModule, { host, locale: 'zh-CN' })
   try {
-    await panel.press({ text: '在此工作区启用' })
-    assert.ok(panel.find({ text: '用 /git 加空格写 Git 批注，其他批注留在本机。' }))
-    await panel.press({ text: '关闭并移除 Git 卡片' })
+    assert.ok(panel.find({ text: /Orca CLI.*新建、未发送/ }))
+    assert.deepEqual(calls, [])
+    await panel.press({ text: '在此工作区开启只读导入' })
+    assert.ok(panel.find({ text: '新备注以 /git 加空格开头，点刷新可立即导入。' }))
+    assert.ok(panel.find({ text: /原生备注保持原样/ }))
+    await panel.press({ text: '关闭只读导入' })
     assert.deepEqual(calls, [true, false].map(enabled => ({
       workspaceId: 'ws-1', branch: 'main', storageDir: '.orca-reviews', enabled
     })))
@@ -298,16 +300,14 @@ test('reports damaged files and requires explicit confirmation before deleting t
 })
 
 
-test('supports editing threads and replies, reply-and-resolve with note, conflict merge, migration, native edit actions, and export', async () => {
+test('supports editing threads and replies, reply-and-resolve with note, conflict merge, migration, skipped imports, and export', async () => {
   const snap = makeSnapshot()
   snap.gitStatusByThread = { [snap.threads[0].id]: 'untracked' }
   snap.issues = [{ path: '.orca-reviews/threads/thr_conflict.json', reason: 'invalidJson', conflict: true }]
   snap.missingFiles = ['docs/old.md']
   snap.nativeReview = {
     enabled: true,
-    shown: 1,
-    edited: 1,
-    editedThreads: [{ threadId: snap.threads[0].id, filePath: 'docs/spec.md', editVersion: 'captured-edit' }],
+    imported: 1,
     skippedImports: [{ filePath: 'docs/huge.md', reason: 'tooLarge' }]
   }
 
@@ -318,8 +318,7 @@ test('supports editing threads and replies, reply-and-resolve with note, conflic
     setStatus: [],
     previewConflict: [],
     resolveConflict: [],
-    migrateFilePath: [],
-    resolveNativeEdit: []
+    migrateFilePath: []
   }
 
   const host = mockHost({
@@ -361,10 +360,6 @@ test('supports editing threads and replies, reply-and-resolve with note, conflic
       'notes.migrateFilePath': (input) => {
         calls.migrateFilePath.push(input)
         return { migrated: 1, results: [{ id: 'thr_123', status: 'moved' }] }
-      },
-      'notes.resolveNativeEdit': (input) => {
-        calls.resolveNativeEdit.push(input)
-        return { enabled: true, shown: 1, edited: 0 }
       }
     }
   })
@@ -450,16 +445,8 @@ test('supports editing threads and replies, reply-and-resolve with note, conflic
       toFilePath: 'docs/spec.md'
     })
 
-    // Resolve locally edited native card
-    await panel.press({ text: '同步到 Git' })
-    assert.deepEqual(calls.resolveNativeEdit[0], {
-      expectedEdit: 'captured-edit',
-      workspaceId: 'ws-1',
-      branch: 'main',
-      storageDir: '.orca-reviews',
-      threadId: snap.threads[0].id,
-      action: 'push'
-    })
+    assert.equal(panel.find({ text: '同步到 Git' }), null)
+    assert.equal(panel.find({ text: '恢复 Git 卡片' }), null)
 
     // Export Markdown summary via files.saveAs
     await panel.press({ label: '导出摘要' })
@@ -689,56 +676,35 @@ test('only-uncommitted remains empty after the last commit and ignored notes are
 })
 
 
-test('a blocked native edit can be saved locally, but cannot overwrite Git or be silently discarded', async () => {
+test('unavailable native import can be disabled offline without losing sidebar discussions', async () => {
   const snap = makeSnapshot()
-  const thread = snap.threads[0]
-  const item = { threadId: thread.id, filePath: thread.filePath, editVersion: 'reviewed', blocked: 'truncated' as const }
-  snap.nativeReview = { enabled: true, shown: 0, edited: 1, editedThreads: [item] }
-  const writes: unknown[] = []
-  const reads: unknown[] = []
-  const body = '[Git · alice] My private edit\n↳ bob  summary'
+  snap.language = 'en'
+  snap.nativeReview = { enabled: true, imported: 2, unavailable: true }
+  const calls: unknown[] = []
   const host = mockHost({
     requests: {
       'notes.getSnapshot': () => ({ ...snap }),
-      'notes.readNativeEdit': input => { reads.push(input); return { body } },
-      'notes.resolveNativeEdit': input => {
-        writes.push(input)
-        return { enabled: true, shown: 1, edited: 0 }
+      'notes.setNativeReview': input => {
+        calls.push(input)
+        snap.nativeReview = { enabled: false, imported: 0 }
+        return snap.nativeReview
       }
-    },
-    results: { 'files.saveAs': { status: 'saved' } }
-  })
-  const panel = await mount(panelModule, { host, locale: 'zh-CN' })
-  try {
-    assert.equal(panel.find({ text: '同步到 Git' })?.disabled, true)
-    assert.equal(reads.length, 0)
-    await panel.press({ text: '恢复 Git 卡片' })
-    assert.deepEqual(writes, [])
-    assert.ok(panel.find({ text: '确认恢复' }))
-    await panel.press({ text: '关闭对照' })
-    assert.deepEqual(writes, [])
-    snap.nativeReview = {
-      enabled: true, shown: 0, edited: 1, editedThreads: [{ ...item, blocked: 'unavailable' }]
     }
-    await panel.post('notes.changed', { reason: 'external' })
-    assert.equal(panel.find({ text: '恢复 Git 卡片' })?.disabled, true)
-    await panel.press({ text: '核对本机副本' })
-    assert.equal(panel.find({ text: '确认恢复' }), null)
-    assert.equal(JSON.stringify(panel.persisted).includes('My private edit'), false)
-    await panel.press({ text: '另存本机副本' })
-    const copies = host.callsOf('files.saveAs') as { data: string }[]
-    assert.equal(copies.length, 1)
-    assert.equal(copies[0].data, body)
-    assert.deepEqual(writes, [])
-    snap.nativeReview = { enabled: true, shown: 0, edited: 1, editedThreads: [{ ...item, editVersion: 'newer' }] }
-    await panel.post('notes.changed', { reason: 'external' })
-    assert.equal(panel.find({ text: '另存本机副本' }), null)
-    await panel.press({ text: '恢复 Git 卡片' })
-    await panel.press({ text: '确认恢复' })
-    assert.deepEqual(writes, [{
-      workspaceId: snap.workspaceId, storageDir: snap.storageDir, branch: snap.branch,
-      threadId: thread.id, expectedEdit: 'newer', action: 'restore'
+  })
+  const panel = await mount(panelModule, { host, locale: 'en' })
+  try {
+    assert.ok(panel.find({ text: /Cannot read native notes/ }))
+    assert.equal(panel.find({ text: 'Restore Git card' }), null)
+    assert.equal(panel.find({ text: 'Sync to Git' }), null)
+    await panel.press({ text: 'Turn off read-only import' })
+    assert.deepEqual(calls, [{
+      workspaceId: snap.workspaceId, storageDir: snap.storageDir, branch: snap.branch, enabled: false
     }])
+    assert.equal(panel.find({ text: /Cannot read native notes/ }), null)
+    assert.ok(panel.find({ text: snap.threads[0].body }))
+    snap.nativeReview = { enabled: false, imported: 0, disabledReason: 'storageDirChanged' }
+    await panel.post('notes.changed', { reason: 'external' })
+    assert.ok(panel.find({ text: /The review folder changed/ }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
   } finally {

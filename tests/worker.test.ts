@@ -26,8 +26,7 @@ describe('git-review-notes worker', () => {
           language: 'zh-CN',
           storageDir: '.orca-reviews',
           authorName: 'alice',
-          authorEmail: 'alice@example.com',
-          showResolvedInEditor: true
+          authorEmail: 'alice@example.com'
         },
         results: {
           'workspace.readContext': {

@@ -2,7 +2,7 @@ import { defineCheck } from 'orca/testing'
 import type { WorkspaceSnapshot } from './types'
 
 const sampleSnapshot: WorkspaceSnapshot = {
-  nativeReview: { enabled: true, shown: 2, edited: 0 },
+  nativeReview: { enabled: true, imported: 2 },
   issues: [],
   gitStatusByThread: { thr_20261228_demo0001: 'untracked' },
   workspaceId: 'ws-demo',
@@ -14,7 +14,6 @@ const sampleSnapshot: WorkspaceSnapshot = {
   headCommit: 'a1b2c3d',
   language: 'zh-CN',
   languageSetting: 'zh-CN',
-  showResolvedInEditor: true,
   authors: ['alice', 'bob', 'yanhaizhe'],
   counts: { total: 2, open: 1, resolved: 1, replies: 2 },
   markdownFiles: [
@@ -171,7 +170,7 @@ export default defineCheck({
         }))
         return {
           ...sampleSnapshot,
-          nativeReview: { enabled: true, shown: threads.length, edited: 0 },
+          nativeReview: { enabled: true, imported: threads.length },
           gitStatusByThread: { thr_review_0: 'staged', thr_review_1: 'ignored' },
           threads,
           counts: { total: threads.length, open: threads.length, resolved: 0, replies: threads.length * 10 },
@@ -184,18 +183,26 @@ export default defineCheck({
       }
     }
   },
-  'native-recovery': {
+  'native-unavailable': {
+    theme: 'light',
+    requests: {
+      'notes.getSnapshot': (): WorkspaceSnapshot => ({
+        ...sampleSnapshot, nativeReview: { enabled: true, imported: 0, unavailable: true }
+      })
+    }
+  },
+  'native-skipped': {
     theme: 'dark',
     requests: {
       'notes.getSnapshot': (): WorkspaceSnapshot => ({
         ...sampleSnapshot,
         language: 'en',
         nativeReview: {
-          enabled: true, shown: 0, edited: 2,
-          editedThreads: sampleSnapshot.threads.map((thread, index) => ({
-            threadId: thread.id, filePath: thread.filePath, editVersion: 'local_' + index,
-            blocked: index === 0 ? 'truncated' : 'unavailable'
-          }))
+          enabled: true, imported: 3,
+          skippedImports: [
+            { filePath: 'docs/linked.md', reason: 'symlink' },
+            { filePath: 'docs/locked.md', reason: 'cannotSave' }
+          ]
         },
         issues: [{ path: '.orca-reviews/threads/thr_conflict.json', reason: 'invalidJson', conflict: true }],
         missingFiles: ['docs/old-design.md'],
@@ -220,7 +227,7 @@ export default defineCheck({
     requests: {
       'notes.getSnapshot': () => ({
         ...sampleSnapshot,
-        nativeReview: { enabled: false, shown: 0, edited: 0 },
+        nativeReview: { enabled: false, imported: 0 },
         threads: [],
         authors: [],
         counts: { total: 0, open: 0, resolved: 0, replies: 0 }

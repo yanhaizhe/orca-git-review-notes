@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "git-review-notes",
   "name": "Git Review Notes / Git 协作批注",
-  "version": "0.6.0",
-  "description": "Collaborate on Markdown review notes right in Orca's native editor and share discussions through Git. 在 Orca 原生 Markdown 编辑器中划词批注、在侧边栏多级回复与管理状态，通过 Git 共享讨论。",
+  "version": "0.6.1",
+  "description": "Import /git notes from Markdown in read-only mode, discuss them in the sidebar and share through Git. 只读导入 Orca 的 /git 备注，在侧栏回复、管理批注，通过 Git 共享讨论。",
   "author": {
     "name": "yanhaizhe",
     "url": "https://github.com/yanhaizhe"
@@ -57,7 +57,7 @@
       {
         "key": "language",
         "title": "界面语言 / Language",
-        "description": "控制侧边栏面板和原生卡片摘要的显示语言。 Language for the review panel and native note summaries.",
+        "description": "控制协作批注侧栏的显示语言。 Language for the review panel.",
         "type": "string",
         "enum": ["auto", "zh-CN", "en"],
         "enumLabels": ["跟随 Orca / Follow Orca", "简体中文", "English"],
@@ -100,13 +100,6 @@
         "description": "仅影响新写入的作者和操作人信息。已有记录保持不变。 Omit email from newly recorded actions. Existing records stay unchanged.",
         "type": "boolean",
         "default": false
-      },
-      {
-        "key": "showResolvedInEditor",
-        "title": "原文显示已解决批注 / Show resolved cards in editor",
-        "description": "在 Orca 原生 Markdown 编辑器中继续显示已解决的 Git 批注卡片。 Keep resolved Git review cards visible in Orca's native Markdown editor.",
-        "type": "boolean",
-        "default": true
       }
     ]
   },

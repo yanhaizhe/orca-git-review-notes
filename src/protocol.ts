@@ -214,12 +214,6 @@ export interface AIPreview {
   records: AIRecord[]
 }
 
-export interface ResolveNativeEditInput extends WorkspaceTarget {
-  threadId: string
-  action: 'push' | 'restore'
-  expectedEdit?: string
-}
-
 export interface ExportSummaryInput extends WorkspaceTarget {
   filter?: ThreadFilter
 }
@@ -234,14 +228,6 @@ declare module 'orca' {
   interface PluginRequests {
     'notes.setNativeReview': {
       input: WorkspaceTarget & { enabled: boolean }
-      output: NativeReviewStatus
-    }
-    'notes.readNativeEdit': {
-      input: WorkspaceTarget & { threadId: string; expectedEdit: string }
-      output: { body: string }
-    }
-    'notes.resolveNativeEdit': {
-      input: ResolveNativeEditInput
       output: NativeReviewStatus
     }
     'notes.getSnapshot': {
